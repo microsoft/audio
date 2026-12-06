@@ -337,7 +337,20 @@ try {
             }
         }
 
-        $snapshot = $devices.Snapshot()
+        try {
+            $snapshot = $devices.Snapshot()
+        }
+        catch [System.Management.Automation.MethodInvocationException] {
+            $inner = $_.Exception.InnerException
+            $transientErrors = @(-2004287484, -2147023728)
+            if ($inner -isnot [System.Runtime.InteropServices.COMException] -or
+                $inner.ErrorCode -notin $transientErrors) {
+                throw
+            }
+            Write-Warning 'An audio endpoint changed while being read. Retrying.'
+            Start-Sleep -Milliseconds $SampleIntervalMilliseconds
+            continue
+        }
         if ($snapshot -ne $previous) {
             Write-Output ('{0,7} ms  {1}' -f $clock.ElapsedMilliseconds, $snapshot)
             $previous = $snapshot
