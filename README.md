@@ -21,6 +21,30 @@ If Time Travel Tracing is enabled, you will see three .run and .out files for th
 Finally, when you indicate to collect "additional system information," there are various other files containing PNP logs and registry keys which are interesting to the audio system, such as the MMDevice registry keys which contain information about all of the audio endpoints in the system, and the pnpstate.pnp which contains driver installation information from the PNP system. Most of these files are plain text. The PNP export contains the same information that is visible in the device manager and event viewer, including driver installation dates, driver versions, driver inf's, event viewer data for PNP, and driver state/failure information. Often the information contained in these logs are necessary for interpreting the logging collected in the repro.etl file, so it is recommended to always collect this information at least once. When collecting a sequence of logs to demonstrate a problem, the additional system information is typically only needed for one collection, the remainder of logs can contain only the repro.etl.
 
 
+### WatchAudioHandoff
+
+Use `CollectAudioLogs\WatchAudioHandoff.ps1` to investigate delayed playback routing when a headset reconnects. It records when the active render endpoints and the default multimedia endpoint change. It reads Core Audio state without changing audio settings or capturing microphone or playback audio.
+
+1. With the headset disconnected, open Windows Bluetooth settings and start the watcher in a separate PowerShell window:
+
+   ```powershell
+   .\CollectAudioLogs\WatchAudioHandoff.ps1 -DurationSeconds 45
+   ```
+
+2. Reconnect the headset. When Bluetooth settings shows **Connected**, press **M** in the PowerShell window to add a marker. If you reproduce unintended speaker playback, use a short test clip.
+3. Compare the marker, the first appearance of the new endpoint in `Active`, and the point when it becomes `Default`. For example:
+
+   ```text
+        20 ms  Default=output-1 Active=[output-1]
+      1400 ms  Connected (manual marker)
+      6550 ms  Default=output-1 Active=[output-1, output-2]
+      7050 ms  Default=output-2 Active=[output-1, output-2]
+   ```
+
+   The example shows an endpoint becoming active about five seconds after the marker, followed by another half second before Windows makes it the default. Endpoint aliases are assigned per run. Times are approximate because the marker is manual and the watcher samples Core Audio every 100 ms by default. Applications can override the multimedia default.
+
+Include the timeline, Windows version and build, and headset model when reporting the issue. For driver-level investigation, collect the Feedback Hub or `CollectAudioLogs` trace as well.
+
 ## Contributing
 
 This project welcomes contributions and suggestions.  Most contributions require you to agree to a
