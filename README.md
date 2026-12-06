@@ -45,6 +45,19 @@ Use `CollectAudioLogs\WatchAudioHandoff.ps1` to investigate delayed playback rou
 
 Include the timeline, Windows version and build, and headset model when reporting the issue. For driver-level investigation, collect the Feedback Hub or `CollectAudioLogs` trace as well.
 
+#### Prevent playback through a fallback speaker
+
+For a headset-only setup, mute the fallback speaker before reconnecting the headset. When Windows routes new shared-mode playback to that output during a reconnect, the speaker is already muted. Windows can still switch to the headset when its playback endpoint is ready.
+
+```powershell
+.\CollectAudioLogs\WatchAudioHandoff.ps1 -ListOutputs
+.\CollectAudioLogs\WatchAudioHandoff.ps1 -OutputName 'Speakers (Realtek(R) Audio)' -OutputMuted $true
+```
+
+Replace the example with the exact speaker name from `-ListOutputs`. The command changes only that active output's mute state. It refuses to modify an output when the name is missing or ambiguous. Add `-WhatIf` to preview the operation. Read the initial `Muted` value from the list if you need to restore it later.
+
+The speaker stays muted after the command exits. Unmute it in Windows Sound settings when you want speaker playback, or run the same command with `-OutputMuted $false`. This does not speed up Bluetooth reconnect. Exclusive-mode streams can bypass software endpoint mute on devices without hardware mute support.
+
 ## Contributing
 
 This project welcomes contributions and suggestions.  Most contributions require you to agree to a
