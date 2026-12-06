@@ -1,12 +1,24 @@
 # SPDX-License-Identifier: MIT
 
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Watch', SupportsShouldProcess)]
 param(
+    [Parameter(ParameterSetName = 'Watch')]
     [ValidateRange(1, 600)]
     [int] $DurationSeconds = 30,
 
+    [Parameter(ParameterSetName = 'Watch')]
     [ValidateRange(50, 2000)]
-    [int] $SampleIntervalMilliseconds = 100
+    [int] $SampleIntervalMilliseconds = 100,
+
+    [Parameter(Mandatory, ParameterSetName = 'List')]
+    [switch] $ListOutputs,
+
+    [Parameter(Mandatory, ParameterSetName = 'SetMute')]
+    [ValidateNotNullOrEmpty()]
+    [string] $OutputName,
+
+    [Parameter(Mandatory, ParameterSetName = 'SetMute')]
+    [bool] $OutputMuted
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,10 +52,69 @@ namespace AudioHandoff
         InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IDevice
     {
-        // The unused slots preserve the IMMDevice vtable layout.
-        void Activate();
-        void OpenPropertyStore();
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object Activate(ref Guid iid, uint clsContext, IntPtr activationParams);
+        IPropertyStore OpenPropertyStore(uint access);
         [return: MarshalAs(UnmanagedType.LPWStr)] string GetId();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyKey
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct CountedPointer
+    {
+        public uint Count;
+        public IntPtr Pointer;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct PropVariant
+    {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public IntPtr Value;
+        // Retain the native union size on both 32-bit and 64-bit Windows.
+        [FieldOffset(8)] public CountedPointer CountedValue;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),
+        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        void GetCount();
+        void GetAt();
+        void GetValue(ref PropertyKey key, out PropVariant value);
+    }
+
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"),
+        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEndpointVolume
+    {
+        // Unused entries preserve the native vtable order.
+        void RegisterControlChangeNotify();
+        void UnregisterControlChangeNotify();
+        void GetChannelCount();
+        void SetMasterVolumeLevel();
+        void SetMasterVolumeLevelScalar();
+        void GetMasterVolumeLevel();
+        void GetMasterVolumeLevelScalar();
+        void SetChannelVolumeLevel();
+        void SetChannelVolumeLevelScalar();
+        void GetChannelVolumeLevel();
+        void GetChannelVolumeLevelScalar();
+        void SetMute([MarshalAs(UnmanagedType.Bool)] bool muted, ref Guid context);
+        [return: MarshalAs(UnmanagedType.Bool)] bool GetMute();
+    }
+
+    public sealed class OutputInfo
+    {
+        public string Name { get; set; }
+        public bool Default { get; set; }
+        public bool Muted { get; set; }
     }
 
     public sealed class RenderDevices : IDisposable
@@ -52,6 +123,9 @@ namespace AudioHandoff
         const int Multimedia = 1;
         const uint Active = 1;
         const int DeviceNotFound = unchecked((int)0x80070490);
+        [DllImport("ole32.dll")]
+        static extern int PropVariantClear(ref PropVariant value);
+
         readonly IDeviceEnumerator enumerator;
         readonly Dictionary<string, int> aliases = new Dictionary<string, int>();
 
@@ -80,17 +154,20 @@ namespace AudioHandoff
             }
         }
 
-        public string Snapshot()
+        IDevice DefaultDevice()
         {
             IDevice device;
             int result = enumerator.GetDefaultAudioEndpoint(Render, Multimedia, out device);
-            string defaultOutput = "none";
-            if (result != DeviceNotFound)
-            {
-                Marshal.ThrowExceptionForHR(result);
-                defaultOutput = Alias(device);
-            }
+            if (result == DeviceNotFound)
+                return null;
+            Marshal.ThrowExceptionForHR(result);
+            return device;
+        }
 
+        public string Snapshot()
+        {
+            IDevice device = DefaultDevice();
+            string defaultOutput = device == null ? "none" : Alias(device);
             var active = new SortedSet<string>(StringComparer.Ordinal);
             IDeviceCollection devices = enumerator.EnumAudioEndpoints(Render, Active);
             try
@@ -107,6 +184,121 @@ namespace AudioHandoff
             return "Default=" + defaultOutput + " Active=[" + String.Join(", ", active) + "]";
         }
 
+        static string Name(IDevice device)
+        {
+            var friendlyName = new PropertyKey {
+                FormatId = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"),
+                PropertyId = 14
+            };
+            const ushort UnicodeString = 31;
+            IPropertyStore properties = device.OpenPropertyStore(0);
+            var value = new PropVariant();
+            try
+            {
+                properties.GetValue(ref friendlyName, out value);
+                return value.Type == UnicodeString ? Marshal.PtrToStringUni(value.Value) : null;
+            }
+            finally
+            {
+                PropVariantClear(ref value);
+                Marshal.ReleaseComObject(properties);
+            }
+        }
+
+        static IEndpointVolume Volume(IDevice device)
+        {
+            const uint AllContexts = 23;
+            Guid iid = typeof(IEndpointVolume).GUID;
+            return (IEndpointVolume)device.Activate(ref iid, AllContexts, IntPtr.Zero);
+        }
+
+        public OutputInfo[] List()
+        {
+            string defaultId = null;
+            IDevice defaultDevice = DefaultDevice();
+            if (defaultDevice != null)
+            {
+                try { defaultId = defaultDevice.GetId(); }
+                finally { Marshal.ReleaseComObject(defaultDevice); }
+            }
+
+            var outputs = new List<OutputInfo>();
+            IDeviceCollection devices = enumerator.EnumAudioEndpoints(Render, Active);
+            try
+            {
+                uint count = devices.GetCount();
+                for (uint index = 0; index < count; index++)
+                {
+                    IDevice device = devices.Item(index);
+                    try
+                    {
+                        IEndpointVolume volume = Volume(device);
+                        try
+                        {
+                            outputs.Add(new OutputInfo {
+                                Name = Name(device),
+                                Default = device.GetId() == defaultId,
+                                Muted = volume.GetMute()
+                            });
+                        }
+                        finally { Marshal.ReleaseComObject(volume); }
+                    }
+                    finally { Marshal.ReleaseComObject(device); }
+                }
+            }
+            finally { Marshal.ReleaseComObject(devices); }
+
+            return outputs.ToArray();
+        }
+
+        public void SetMute(string outputName, bool muted)
+        {
+            IDevice match = null;
+            IDeviceCollection devices = enumerator.EnumAudioEndpoints(Render, Active);
+            try
+            {
+                uint count = devices.GetCount();
+                for (uint index = 0; index < count; index++)
+                {
+                    IDevice device = devices.Item(index);
+                    try
+                    {
+                        if (!String.Equals(Name(device), outputName, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (match != null)
+                            throw new InvalidOperationException("More than one active output has this name.");
+                        match = device;
+                        device = null;
+                    }
+                    finally
+                    {
+                        if (device != null)
+                            Marshal.ReleaseComObject(device);
+                    }
+                }
+
+                if (match == null)
+                    throw new InvalidOperationException("No active output has this exact name. Use -ListOutputs.");
+
+                IEndpointVolume volume = Volume(match);
+                try
+                {
+                    Guid context = Guid.Empty;
+                    if (volume.GetMute() != muted)
+                        volume.SetMute(muted, ref context);
+                    if (volume.GetMute() != muted)
+                        throw new InvalidOperationException("Windows did not apply the requested mute state.");
+                }
+                finally { Marshal.ReleaseComObject(volume); }
+            }
+            finally
+            {
+                if (match != null)
+                    Marshal.ReleaseComObject(match);
+                Marshal.ReleaseComObject(devices);
+            }
+        }
+
         public void Dispose()
         {
             Marshal.ReleaseComObject(enumerator);
@@ -118,6 +310,19 @@ namespace AudioHandoff
 
 $devices = New-Object AudioHandoff.RenderDevices
 try {
+    if ($ListOutputs) {
+        $devices.List()
+        return
+    }
+
+    if ($PSCmdlet.ParameterSetName -eq 'SetMute') {
+        $action = if ($OutputMuted) { 'Mute playback' } else { 'Unmute playback' }
+        if ($PSCmdlet.ShouldProcess($OutputName, $action)) {
+            $devices.SetMute($OutputName, $OutputMuted)
+        }
+        return
+    }
+
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $canReadKeys = -not [Console]::IsInputRedirected -and $Host.Name -eq 'ConsoleHost'
     Write-Output 'Monitoring Windows multimedia outputs.'
